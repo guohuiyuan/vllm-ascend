@@ -210,6 +210,41 @@ class PunicaWrapperNPU(PunicaWrapperBase):
     def _get_token_lora_indices(self, x: torch.Tensor) -> torch.Tensor:
         return torch.narrow(self._token_lora_indices, 0, 0, x.size(0))
 
+    def _get_logits_lora_indices(self, num_rows: int) -> torch.Tensor:
+        """Return one LoRA index per logits row for ``add_lora_logits``.
+
+        ``_sampler_indices`` only holds ``indices_len[1]`` valid entries: that
+        buffer is per *request* (see ``convert_mapping``), whereas
+        ``add_lora_logits`` is handed one row per *token*. The two lengths
+        coincide for decode, but not when vLLM computes batched prompt logits:
+        with ``prompt_logprobs`` the prefill computes logits -- and therefore
+        the LoRA logits delta -- for every prompt token, so ``x.size(0)`` can be
+        far larger than ``indices_len[1]``. Slicing the sampler buffer to the
+        row count then hands ``torch.empty`` leftovers to the bgmv kernels,
+        which read them as adapter slots and fault in the AscendC kernels
+        (507057 GM out-of-bounds / 507035 ``IndexCheckKernel`` assertion).
+
+        The rows past the sampler mapping are prompt-token rows, so the
+        per-token mapping is the right one for them; it is built from the same
+        ``-1``-terminated representation, so rows without an active adapter
+        keep a zero delta. Rows the token mapping does not cover are padded
+        with ``-1`` and skipped by the kernels.
+        """
+        sampler_len = self.indices_len[1] or 0
+        if num_rows <= sampler_len:
+            return torch.narrow(self._sampler_indices, 0, 0, num_rows)
+
+        token_len = min(num_rows, self.indices_len[0] or 0)
+        indices = torch.full(
+            (num_rows,),
+            -1,
+            dtype=self._sampler_indices.dtype,
+            device=self._sampler_indices.device,
+        )
+        if token_len > 0:
+            indices[:token_len].copy_(self._token_lora_indices[:token_len])
+        return indices
+
     def _in_graph_mode(self) -> bool:
         try:
             return torch.npu.is_current_stream_capturing()
@@ -618,7 +653,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         x = x.view(-1, x.shape[-1])
         r = lora_b_stacked.size(-1)
 
-        indices = torch.narrow(self._sampler_indices, 0, 0, x.size(0))
+        indices = self._get_logits_lora_indices(x.size(0))
 
         if y.size(1) < r:
             # Ascend bgmv_expand requires hidden_out >= hidden_in (LoRA rank).

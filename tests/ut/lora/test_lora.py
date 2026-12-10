@@ -401,6 +401,54 @@ def test_packed_single_lora_matmul(add_inputs: bool) -> None:
     torch.testing.assert_close(y, expected)
 
 
+def _logits_wrapper(sampler_indices: list[int], token_lora_indices: list[int], indices_len: list[int]):
+    wrapper = object.__new__(PunicaWrapperNPU)
+    wrapper._sampler_indices = torch.tensor(sampler_indices, dtype=torch.long)
+    wrapper._token_lora_indices = torch.tensor(token_lora_indices, dtype=torch.long)
+    wrapper.indices_len = indices_len
+    wrapper.bgmv_shrink = Mock()
+    wrapper.bgmv_expand = Mock()
+    return wrapper
+
+
+def test_add_lora_logits_decode_rows_follow_sampler_mapping() -> None:
+    wrapper = _logits_wrapper([0, 1, 7, 7], [0, 1, 7, 7], [2, 2, 2, 2])
+    x = torch.randn(2, 4, dtype=torch.bfloat16)
+    y = torch.zeros(2, 6, dtype=torch.bfloat16)
+
+    wrapper.add_lora_logits(y, x, torch.randn(2, 2, 4), torch.randn(2, 6, 2), 1.0)
+
+    indices = wrapper.bgmv_shrink.call_args.args[3]
+    torch.testing.assert_close(indices, torch.tensor([0, 1]))
+
+
+def test_add_lora_logits_prompt_rows_use_token_mapping() -> None:
+    # Batched prompt logits: 8 rows, but only 2 requests in the sampler mapping.
+    # The 7s past indices_len[1] are the uninitialized leftovers of torch.empty.
+    wrapper = _logits_wrapper([0, 1, 7, 7, 7, 7, 7, 7], [0, 0, 1, 0, 1, 1, 1, 1], [8, 2, 2, 8])
+    x = torch.randn(8, 4, dtype=torch.bfloat16)
+    y = torch.zeros(8, 6, dtype=torch.bfloat16)
+
+    wrapper.add_lora_logits(y, x, torch.randn(2, 2, 4), torch.randn(2, 6, 2), 1.0)
+
+    indices = wrapper.bgmv_shrink.call_args.args[3]
+    torch.testing.assert_close(indices, wrapper._token_lora_indices[:8])
+    assert bool(((indices == -1) | ((indices >= 0) & (indices < 2))).all())
+
+
+def test_add_lora_logits_pads_rows_beyond_token_mapping() -> None:
+    # The row count exceeds both mappings: the tail must be the -1 sentinel that
+    # the bgmv kernels skip, never a read past the initialized region.
+    wrapper = _logits_wrapper([0, 1, 7, 7, 7, 7, 7, 7], [0, 1, 0, 1, 0, 1, 7, 7], [6, 2, 2, 6])
+    x = torch.randn(8, 4, dtype=torch.bfloat16)
+    y = torch.zeros(8, 6, dtype=torch.bfloat16)
+
+    wrapper.add_lora_logits(y, x, torch.randn(2, 2, 4), torch.randn(2, 6, 2), 1.0)
+
+    indices = wrapper.bgmv_shrink.call_args.args[3]
+    torch.testing.assert_close(indices, torch.tensor([0, 1, 0, 1, 0, 1, -1, -1]))
+
+
 _LORA_MODULES = (
     "vllm_ascend.lora.lora_ops",
     "vllm_ascend.lora.fused_moe",
